@@ -378,6 +378,8 @@ jobs:
       - macos
     runs-on: ubuntu-latest
     if: success() && contains(github.ref, 'tags/v')
+    permissions:
+      contents: write # create the release in this fork
     steps:
       - uses: actions/checkout@v7
       - name: set version (which gets used as release name)

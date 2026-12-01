@@ -491,8 +491,13 @@ pub(crate) unsafe fn map_device_descriptor<'a>(
                 },
                 None => base_limits,
             },
-            // TODO(wgpu.h)
-            memory_hints: Default::default(),
+            // Small allocator blocks by default (MemoryUsage): Performance's 256 MiB device blocks cost
+            // 100-225 MB of extra VRAM in a phone-sized game scene with no measurable frame-time gain.
+            // WGPU_MEMORY_HINTS=performance restores upstream's behaviour.
+            memory_hints: match std::env::var("WGPU_MEMORY_HINTS").as_deref() {
+                Ok("performance") => wgt::MemoryHints::Performance,
+                _ => wgt::MemoryHints::MemoryUsage,
+            },
             trace: Default::default(),
             experimental_features: wgt::ExperimentalFeatures::disabled(),
         },
