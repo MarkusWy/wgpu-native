@@ -1544,6 +1544,10 @@ extern "C"
 
     WGPUShaderModule wgpuDeviceCreateShaderModuleTrusted(WGPUDevice device, WGPUShaderModuleDescriptor const * descriptor, WGPUShaderRuntimeChecks runtimeChecks);
 
+/* Fork (sombie): a driver pipeline cache per device (Vulkan; needs WGPUNativeFeature_PipelineCache). */
+WGPUBool wgpuDeviceSetPipelineCacheData(WGPUDevice device, const uint8_t* data, size_t size);
+size_t wgpuDeviceGetPipelineCacheData(WGPUDevice device, uint8_t* out, size_t capacity);
+
 #ifdef __cplusplus
 } // extern "C"
 #endif

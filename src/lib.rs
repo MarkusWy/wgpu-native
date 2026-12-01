@@ -180,6 +180,9 @@ pub struct WGPUDeviceImpl {
     id: id::DeviceId,
     queue: Arc<QueueId>,
     error_sink: ErrorSink,
+    // Fork: one driver pipeline cache per device, used by every pipeline it builds
+    // (wgpuDeviceSetPipelineCacheData / wgpuDeviceGetPipelineCacheData).
+    pipeline_cache: Mutex<Option<id::PipelineCacheId>>,
 }
 impl Drop for WGPUDeviceImpl {
     fn drop(&mut self) {
@@ -192,8 +195,70 @@ impl Drop for WGPUDeviceImpl {
                 Err(err) => handle_error_fatal(err, "WGPUDeviceImpl::drop"),
             }
 
+            if let Some(cache) = self.pipeline_cache.lock().take() {
+                context.pipeline_cache_drop(cache);
+            }
             context.device_drop(self.id);
         }
+    }
+}
+
+/// Fork: gives the device a driver pipeline cache (Vulkan), seeded with `data` from an earlier
+/// wgpuDeviceGetPipelineCacheData when given (a blob of another driver / device is ignored: the cache starts
+/// empty). Every render and compute pipeline created afterwards uses it. Needs the PipelineCache native feature
+/// on the device; returns false (and changes nothing) when the cache cannot be made.
+#[no_mangle]
+pub unsafe extern "C" fn wgpuDeviceSetPipelineCacheData(
+    device: native::WGPUDevice,
+    data: *const u8,
+    size: usize,
+) -> native::WGPUBool {
+    let device = device.as_ref().expect("invalid device");
+    let data = if data.is_null() || size == 0 {
+        None
+    } else {
+        Some(Cow::Borrowed(std::slice::from_raw_parts(data, size)))
+    };
+    let desc = wgc::pipeline::PipelineCacheDescriptor {
+        label: Some(Cow::Borrowed("device pipeline cache")),
+        data,
+        fallback: true,
+    };
+    let (cache, error) = device
+        .context
+        .device_create_pipeline_cache(device.id, &desc, None);
+    if error.is_some() {
+        device.context.pipeline_cache_drop(cache);
+        return false as native::WGPUBool;
+    }
+    if let Some(old) = device.pipeline_cache.lock().replace(cache) {
+        device.context.pipeline_cache_drop(old);
+    }
+    true as native::WGPUBool
+}
+
+/// Fork: the device pipeline cache's data, to save and hand to wgpuDeviceSetPipelineCacheData on a later run.
+/// Returns its size in bytes (0: no cache, or the backend has none); the bytes are copied to `out` when it is
+/// non-null and `capacity` is large enough.
+#[no_mangle]
+pub unsafe extern "C" fn wgpuDeviceGetPipelineCacheData(
+    device: native::WGPUDevice,
+    out: *mut u8,
+    capacity: usize,
+) -> usize {
+    let device = device.as_ref().expect("invalid device");
+    let cache = match *device.pipeline_cache.lock() {
+        Some(cache) => cache,
+        None => return 0,
+    };
+    match device.context.pipeline_cache_get_data(cache) {
+        Some(bytes) => {
+            if !out.is_null() && capacity >= bytes.len() {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len());
+            }
+            bytes.len()
+        }
+        None => 0,
     }
 }
 
@@ -874,6 +939,7 @@ pub unsafe extern "C" fn wgpuAdapterRequestDevice(
                         id: queue_id,
                     }),
                     error_sink: error_sink.clone(),
+                    pipeline_cache: Mutex::new(None),
                 }
             });
             let device = Arc::into_raw(device_impl);
@@ -2039,9 +2105,14 @@ pub unsafe extern "C" fn wgpuDeviceCreateComputePipeline(
     device: native::WGPUDevice,
     descriptor: Option<&native::WGPUComputePipelineDescriptor>,
 ) -> native::WGPUComputePipeline {
-    let (device_id, context, error_sink) = {
+    let (device_id, context, error_sink, pipeline_cache) = {
         let device = device.as_ref().expect("invalid device");
-        (device.id, &device.context, &device.error_sink)
+        (
+            device.id,
+            &device.context,
+            &device.error_sink,
+            *device.pipeline_cache.lock(),
+        )
     };
     let descriptor = descriptor.expect("invalid descriptor");
 
@@ -2072,8 +2143,7 @@ pub unsafe extern "C" fn wgpuDeviceCreateComputePipeline(
             // TODO(wgpu.h)
             zero_initialize_workgroup_memory: false,
         },
-        // TODO(wgpu.h)
-        cache: None,
+        cache: pipeline_cache,
     };
 
     let (compute_pipeline_id, error) =
@@ -2206,9 +2276,14 @@ pub unsafe extern "C" fn wgpuDeviceCreateRenderPipeline(
     device: native::WGPUDevice,
     descriptor: Option<&native::WGPURenderPipelineDescriptor>,
 ) -> native::WGPURenderPipeline {
-    let (device_id, context, error_sink) = {
+    let (device_id, context, error_sink, pipeline_cache) = {
         let device = device.as_ref().expect("invalid device");
-        (device.id, &device.context, &device.error_sink)
+        (
+            device.id,
+            &device.context,
+            &device.error_sink,
+            *device.pipeline_cache.lock(),
+        )
     };
     let descriptor = descriptor.expect("invalid descriptor");
 
@@ -2357,8 +2432,7 @@ pub unsafe extern "C" fn wgpuDeviceCreateRenderPipeline(
             }),
         // TODO(wgpu.h)
         multiview_mask: None,
-        // TODO(wgpu.h)
-        cache: None,
+        cache: pipeline_cache,
     };
 
     let (render_pipeline_id, error) = context.device_create_render_pipeline(device_id, &desc, None);
